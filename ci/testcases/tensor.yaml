@@ -153,6 +153,15 @@ tests:
   app: sgemm_tcu
   configs: -DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DVX_CFG_TCU_TYPE_TFR -DVX_CFG_TCU_FP8_ENABLE -DITYPE=bf8 -DOTYPE=fp32
   args: -z
+# fp16 subnormals in A row 0 (-s): DSP fp16_to_fp32 must compute 2^(-15 - lz).
+- id: sgemm_tcu-dsp-fp16-subnormals
+  via: blackbox
+  drivers:
+  - simx
+  - rtlsim
+  app: sgemm_tcu
+  configs: -DVX_CFG_NUM_THREADS=8 -DVX_CFG_EXT_TCU_ENABLE -DVX_CFG_TCU_TYPE_DSP -DITYPE=fp16 -DOTYPE=fp32
+  args: -s
 - id: sgemm2_tcu-2
   via: blackbox
   drivers:
