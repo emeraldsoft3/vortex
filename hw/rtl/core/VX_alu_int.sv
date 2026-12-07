@@ -273,6 +273,7 @@ module VX_alu_int import VX_gpu_pkg::*; #(
     // assignment: with two conditional writes of header.tmask in one block,
     // the 5.050 simulator build set the header bits above tmask (cta_id, wid,
     // uuid).
+    wire is_vote_op = (execute_if.data.op_args.alu.xtype == ALU_TYPE_OTHER) && (alu_op[3:2] == 2'b00);
     wire is_wgather = (execute_if.data.op_args.alu.xtype == ALU_TYPE_OTHER) && alu_op[3];
     wire is_jmp_misaligned = br_misaligned && inst_br_is_static(br_op);
     wire [NUM_LANES-1:0] alu_tmask = is_jmp_misaligned ? NUM_LANES'(0)
@@ -292,16 +293,105 @@ module VX_alu_int import VX_gpu_pkg::*; #(
 `endif
     wire br_misaligned_r;
 
+    wire rsp_valid_in, rsp_ready_in;
+    header_t rsp_hdr_in;
+    wire [NUM_LANES-1:0][`VX_CFG_XLEN-1:0] rsp_res_in;
+    wire rsp_is_br_in   = vote_draining_w ? 1'b0 : is_br_op;
+    wire rsp_br_mis_in  = vote_draining_w ? 1'b0 : br_misaligned;
+`ifdef VX_CFG_EXT_C_ENABLE
+    wire rsp_is_rvc_in  = vote_draining_w ? 1'b0 : is_rvc_in;
+`endif
+
+    localparam VOTE_PID_BITS = `LOG2UP(`VX_CFG_NUM_THREADS / NUM_LANES);
+
+    wire vote_draining_w;
+    if (VOTE_PID_BITS != 0) begin : g_vote_multipkt
+        localparam NUM_PACKETS = (1 << VOTE_PID_BITS);
+
+        reg vote_draining;
+        reg [VOTE_PID_BITS-1:0] vote_drain_idx, vote_drain_last;
+        header_t [NUM_PACKETS-1:0] vote_hdr_buf;
+        reg [`VX_CFG_XLEN-1:0] vote_ballot_acc, vote_final_res_r;
+        reg vote_true_acc, vote_false_acc;
+
+        wire [VOTE_PID_BITS-1:0] pkt_pid = execute_if.data.header.pid;
+        wire pkt_sop = execute_if.data.header.sop;
+        wire pkt_eop = execute_if.data.header.eop;
+        wire vote_in_fire = execute_if.valid && execute_if.ready && is_vote_op;
+
+        wire next_vote_true  = (pkt_sop ? 1'b0 : vote_true_acc)  || has_vote_true;
+        wire next_vote_false = (pkt_sop ? 1'b0 : vote_false_acc) || has_vote_false;
+        wire [`VX_CFG_XLEN-1:0] next_ballot = (pkt_sop ? '0 : vote_ballot_acc)
+                                            | (`VX_CFG_XLEN'(vote_true) << (pkt_pid * NUM_LANES));
+
+        wire final_vote_all = ~next_vote_false;
+        wire final_vote_uni = ~next_vote_true || ~next_vote_false;
+
+        reg [`VX_CFG_XLEN-1:0] final_vote_res;
+        always @(*) begin
+            case (alu_op[1:0])
+                INST_VOTE_ALL: final_vote_res = `VX_CFG_XLEN'(final_vote_all);
+                INST_VOTE_ANY: final_vote_res = `VX_CFG_XLEN'(next_vote_true);
+                INST_VOTE_UNI: final_vote_res = `VX_CFG_XLEN'(final_vote_uni);
+                INST_VOTE_BAL: final_vote_res = next_ballot;
+            endcase
+        end
+
+        always @(posedge clk) begin
+            if (reset) begin
+                vote_draining  <= 1'b0;
+                vote_true_acc  <= 1'b0;
+                vote_false_acc <= 1'b0;
+                vote_ballot_acc <= '0;
+            end else begin
+                if (vote_in_fire) begin
+                    vote_hdr_buf[pkt_pid] <= alu_hdr_in;
+                    if (pkt_eop) begin
+                        vote_final_res_r <= final_vote_res;
+                        vote_drain_idx   <= '0;
+                        vote_drain_last  <= pkt_pid;
+                        vote_draining    <= 1'b1;
+                        vote_true_acc    <= 1'b0;
+                        vote_false_acc   <= 1'b0;
+                        vote_ballot_acc  <= '0;
+                    end else begin
+                        vote_true_acc   <= next_vote_true;
+                        vote_false_acc  <= next_vote_false;
+                        vote_ballot_acc <= next_ballot;
+                    end
+                end else if (vote_draining && rsp_ready_in) begin
+                    if (vote_drain_idx == vote_drain_last) begin
+                        vote_draining <= 1'b0;
+                    end else begin
+                        vote_drain_idx <= vote_drain_idx + 1'b1;
+                    end
+                end
+            end
+        end
+
+        assign vote_draining_w  = vote_draining;
+        assign execute_if.ready = ~vote_draining && (is_vote_op || rsp_ready_in);
+        assign rsp_valid_in     = vote_draining || (execute_if.valid && ~is_vote_op);
+        assign rsp_hdr_in       = vote_draining ? vote_hdr_buf[vote_drain_idx] : alu_hdr_in;
+        assign rsp_res_in       = vote_draining ? {NUM_LANES{vote_final_res_r}} : alu_result;
+    end else begin : g_vote_singlepkt
+        assign vote_draining_w  = 1'b0;
+        assign execute_if.ready = rsp_ready_in;
+        assign rsp_valid_in     = execute_if.valid;
+        assign rsp_hdr_in       = alu_hdr_in;
+        assign rsp_res_in       = alu_result;
+    end
+
     VX_elastic_buffer #(
         .DATAW ($bits(header_t) + (NUM_LANES * `VX_CFG_XLEN) + PC_BITS + 1 + INST_BR_BITS + LANE_WIDTH + 1 + `VX_CFG_EXT_C_ENABLED)
     ) rsp_buf (
         .clk      (clk),
         .reset    (reset),
-        .valid_in (execute_if.valid),
-        .ready_in (execute_if.ready),
-        .data_in  ({alu_hdr_in,           alu_result,   cbr_dest,   is_br_op,   br_op,   last_tid,   br_misaligned
-            `ifdef VX_CFG_EXT_C_ENABLE , is_rvc_in `endif }),
-        .data_out ({result_if.data.header, alu_result_r, cbr_dest_r, is_br_op_r, br_op_r, last_tid_r, br_misaligned_r
+        .valid_in (rsp_valid_in),
+        .ready_in (rsp_ready_in),
+        .data_in  ({rsp_hdr_in,           rsp_res_in,   cbr_dest,   rsp_is_br_in, br_op,   last_tid,   rsp_br_mis_in
+            `ifdef VX_CFG_EXT_C_ENABLE , rsp_is_rvc_in `endif }),
+        .data_out ({result_if.data.header, alu_result_r, cbr_dest_r, is_br_op_r,   br_op_r, last_tid_r, br_misaligned_r
             `ifdef VX_CFG_EXT_C_ENABLE , is_rvc_r `endif }),
         .valid_out (result_if.valid),
         .ready_out (result_if.ready)
